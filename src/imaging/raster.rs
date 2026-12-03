@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use image::{DynamicImage, ImageReader, RgbaImage};
@@ -10,6 +11,8 @@ use crate::i18n;
 
 #[derive(Clone, Debug)]
 pub struct DecodedImage {
+    /// Identity of this pixel buffer. Clones share it; a new decode never reuses it.
+    pub id: u64,
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<[u8]>,
@@ -18,13 +21,30 @@ pub struct DecodedImage {
     pub format: Option<String>,
 }
 
+fn next_image_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl DecodedImage {
     pub fn from_rgba(image: RgbaImage, source_width: u32, source_height: u32, format: Option<String>) -> Self {
         let (width, height) = image.dimensions();
+        Self::from_raw(width, height, Arc::from(image.into_raw()), source_width, source_height, format)
+    }
+
+    pub fn from_raw(
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
+        source_width: u32,
+        source_height: u32,
+        format: Option<String>,
+    ) -> Self {
         Self {
+            id: next_image_id(),
             width,
             height,
-            rgba: Arc::from(image.into_raw()),
+            rgba,
             source_width,
             source_height,
             format,

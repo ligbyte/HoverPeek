@@ -20,11 +20,14 @@ use super::highlight;
 use super::markdown;
 use super::theme::{self, Palette};
 
-const HEADER_H: f32 = 52.0;
+/// Painted title-bar height for text, folder, and archive previews.
+/// Two tight lines (name, then encoding/size) plus a hairline.
+const HEADER_H: f32 = 46.0;
 const MIN_W: f32 = 320.0;
 const MIN_H: f32 = 120.0;
 /// Half of each side, so the preview covers one quarter of the previous area.
 const WINDOW_SCALE: f32 = 0.5;
+const IMAGE_TEXTURE: usize = usize::MAX - 1;
 const VIDEO_TEXTURE: usize = usize::MAX;
 const APP_ICON: &str = r"F:\app_icon.ico";
 
@@ -168,6 +171,8 @@ struct PreviewUi {
     media_h: u32,
     media_locked: bool,
     video_seq: u64,
+    /// `DecodedImage::id` last uploaded into `IMAGE_TEXTURE`.
+    image_stamp: u64,
     lines: Vec<egui::text::LayoutJob>,
 }
 
@@ -619,9 +624,10 @@ impl PeekApp {
     fn advance_gif(&mut self) {
         if let Some(rx) = &self.gif_rx {
             if let Ok(frames) = rx.try_recv() {
+                let delay = frames.first().map(|frame| frame.delay_ms.max(20)).unwrap_or(100);
                 self.preview.gif = frames;
                 self.preview.gif_index = 0;
-                self.preview.gif_next = Some(Instant::now());
+                self.preview.gif_next = Some(Instant::now() + Duration::from_millis(delay as u64));
                 self.gif_rx = None;
             }
         }
@@ -680,15 +686,21 @@ impl PeekApp {
         let inner = self.preview.inner.clone();
         let gif = self.preview.gif.get(self.preview.gif_index).map(|f| f.image.clone());
         let video_error = self.video.as_ref().and_then(|v| v.error());
+        self.textures.retain(|key, _| *key == IMAGE_TEXTURE || *key == VIDEO_TEXTURE);
         let mut textures = std::mem::take(&mut self.textures);
         let mut uploaded = self.preview.video_seq;
+        let mut image_stamp = self.preview.image_stamp;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("peek-preview"), builder, |ui, _| {
             theme::apply(ui.ctx(), dark);
-            ui.set_opacity(fade);
             let palette = theme::palette(ui);
-            actions = draw_preview(ui, &palette, dark, font_size, content.as_ref(), loading.as_deref(), expanded, history, &lines, details, inner.as_ref(), gif.as_ref(), video_frame.as_ref(), video_error.as_deref(), &mut textures, &mut uploaded);
+            // Cover the previous frame before the fade, so a new GIF does not
+            // composite over the last image or video.
+            ui.painter().rect_filled(ui.max_rect(), 0.0, palette.surface);
+            ui.set_opacity(fade);
+            actions = draw_preview(ui, &palette, dark, font_size, content.as_ref(), loading.as_deref(), expanded, history, &lines, details, inner.as_ref(), gif.as_ref(), video_frame.as_ref(), video_error.as_deref(), &mut textures, &mut uploaded, &mut image_stamp);
         });
         self.preview.video_seq = uploaded;
+        self.preview.image_stamp = image_stamp;
         self.textures = textures;
         self.apply_preview_actions(actions);
         if let Some(rect) = self.preview.rect {
@@ -854,48 +866,13 @@ fn draw_preview(
     video_error: Option<&str>,
     textures: &mut HashMap<usize, TextureHandle>,
     uploaded: &mut u64,
+    image_stamp: &mut u64,
 ) -> PreviewActions {
     let mut actions = PreviewActions::default();
     let tight = content.is_some_and(|c| matches!(c.kind, PreviewKind::Image | PreviewKind::Video));
     ui.painter().rect_filled(ui.max_rect(), 0.0, palette.surface);
     if !tight {
-        let path = content.and_then(|c| c.source_path.as_deref()).or(loading).unwrap_or("");
-        let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
-        egui::Frame::new()
-            .fill(palette.surface)
-            .inner_margin(egui::Margin::symmetric(16, 12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if history && quiet_button(ui, "←", palette).on_hover_text(i18n::t("FolderBack")).clicked() {
-                        actions.back = true;
-                    }
-                    ui.label(RichText::new(name).size(15.0).strong().color(palette.text));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if content.is_some_and(|c| c.kind == PreviewKind::Archive) {
-                            let label = if expanded { i18n::t("CollapseFileList") } else { i18n::t("ExpandFileList") };
-                            if quiet_button(ui, &label, palette).clicked() {
-                                actions.toggle_expand = true;
-                            }
-                        }
-                    });
-                });
-                let meta = meta_line(content);
-                if !meta.is_empty() {
-                    ui.label(RichText::new(meta).size(12.0).color(palette.text_tertiary));
-                }
-                ui.horizontal(|ui| {
-                    if content.is_some_and(|c| c.is_placeholder) {
-                        badge(ui, palette, &i18n::t("BadgeLowRes"));
-                    }
-                    if content.is_some_and(|c| c.is_truncated) {
-                        badge(ui, palette, &i18n::t("BadgeTruncated"));
-                    }
-                });
-            });
-        let width = ui.available_width();
-        let y = ui.cursor().min.y;
-        ui.painter().hline(ui.cursor().min.x..=ui.cursor().min.x + width, y, egui::Stroke::new(1.0, palette.stroke));
-        ui.add_space(8.0);
+        draw_header(ui, palette, content, loading, expanded, history, &mut actions);
     }
     if let Some(path) = loading {
         message(ui, palette, &i18n::t("PreviewLoading"), path, None, false, &mut actions);
@@ -906,7 +883,7 @@ fn draw_preview(
         PreviewKind::Image => {
             let image = gif.or(content.image.as_ref());
             if let Some(image) = image {
-                show_image(ui, image, textures, true);
+                show_image(ui, image, textures, image_stamp, true);
             }
         }
         PreviewKind::Folder | PreviewKind::Archive if expanded => {
@@ -941,7 +918,7 @@ fn draw_preview(
                 }
                 if cols.len() == 2 {
                     if let Some(image) = inner.and_then(|r| r.image.as_ref()) {
-                        show_image(&mut cols[1], image, textures, false);
+                        show_image(&mut cols[1], image, textures, image_stamp, false);
                     }
                 }
             });
@@ -952,7 +929,7 @@ fn draw_preview(
             } else if let Some(frame) = video {
                 show_video_frame(ui, frame, textures, uploaded);
             } else if let Some(poster) = &content.image {
-                let response = show_image(ui, poster, textures, true);
+                let response = show_image(ui, poster, textures, image_stamp, true);
                 if response.clicked() {
                     actions.play = true;
                 }
@@ -985,12 +962,86 @@ fn draw_preview(
     actions
 }
 
-fn show_image(ui: &mut egui::Ui, image: &DecodedImage, textures: &mut HashMap<usize, TextureHandle>, fill: bool) -> egui::Response {
-    let key = image.rgba.as_ptr() as usize;
-    let handle = textures.entry(key).or_insert_with(|| {
+fn draw_header(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    content: Option<&PreviewResult>,
+    loading: Option<&str>,
+    expanded: bool,
+    history: bool,
+    actions: &mut PreviewActions,
+) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_H), egui::Sense::hover());
+    let mut header = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(12.0, 5.0)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    header.set_clip_rect(rect);
+    header.spacing_mut().item_spacing.y = 1.0;
+    header.spacing_mut().interact_size.y = 16.0;
+    let path = content.and_then(|item| item.source_path.as_deref()).or(loading).unwrap_or("");
+    let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+    header.horizontal(|ui| {
+        if history && header_button(ui, "←", palette).on_hover_text(i18n::t("FolderBack")).clicked() {
+            actions.back = true;
+        }
+        ui.label(RichText::new(name).size(13.5).strong().color(palette.text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if content.is_some_and(|item| item.kind == PreviewKind::Archive) {
+                let label = if expanded { i18n::t("CollapseFileList") } else { i18n::t("ExpandFileList") };
+                if header_button(ui, &label, palette).clicked() {
+                    actions.toggle_expand = true;
+                }
+            }
+            if content.is_some_and(|item| item.is_truncated) {
+                badge(ui, palette, &i18n::t("BadgeTruncated"));
+            }
+            if content.is_some_and(|item| item.is_placeholder) {
+                badge(ui, palette, &i18n::t("BadgeLowRes"));
+            }
+        });
+    });
+    let meta = meta_line(content);
+    if !meta.is_empty() {
+        header.label(RichText::new(meta).size(11.0).color(palette.text_tertiary));
+    }
+    ui.painter().hline(rect.left()..=rect.right(), rect.bottom() - 1.0, egui::Stroke::new(1.0, palette.stroke));
+}
+
+fn header_button(ui: &mut egui::Ui, text: &str, palette: &Palette) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.0).color(palette.text))
+            .fill(Color32::WHITE)
+            .stroke(egui::Stroke::new(1.0, palette.stroke))
+            .corner_radius(4)
+            .min_size(egui::vec2(16.0, 18.0)),
+    )
+}
+
+fn show_image(
+    ui: &mut egui::Ui,
+    image: &DecodedImage,
+    textures: &mut HashMap<usize, TextureHandle>,
+    stamp: &mut u64,
+    fill: bool,
+) -> egui::Response {
+    let current = textures.get(&IMAGE_TEXTURE).filter(|_| *stamp == image.id).cloned();
+    let handle = if let Some(handle) = current {
+        handle
+    } else {
         let color = ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &image.rgba);
-        ui.ctx().load_texture(format!("peek-{key}"), color, TextureOptions::LINEAR)
-    }).clone();
+        let handle = if let Some(handle) = textures.get_mut(&IMAGE_TEXTURE) {
+            handle.set(color, TextureOptions::LINEAR);
+            handle.clone()
+        } else {
+            let handle = ui.ctx().load_texture("peek-image", color, TextureOptions::LINEAR);
+            textures.insert(IMAGE_TEXTURE, handle.clone());
+            handle
+        };
+        *stamp = image.id;
+        handle
+    };
     if fill {
         paint_texture(ui, &handle)
     } else {

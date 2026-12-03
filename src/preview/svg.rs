@@ -52,14 +52,14 @@ fn render(request: &PreviewRequest) -> Result<PreviewResult, String> {
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    let image = DecodedImage {
+    let image = DecodedImage::from_raw(
         width,
         height,
-        rgba: std::sync::Arc::from(pixmap.take()),
-        source_width: bounds_w.round().max(1.0) as u32,
-        source_height: bounds_h.round().max(1.0) as u32,
-        format: Some("SVG".to_string()),
-    };
+        std::sync::Arc::from(pixmap.take()),
+        bounds_w.round().max(1.0) as u32,
+        bounds_h.round().max(1.0) as u32,
+        Some("SVG".to_string()),
+    );
     Ok(PreviewResult {
         kind: PreviewKind::Image,
         image_width: image.source_width,
