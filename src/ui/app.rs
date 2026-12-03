@@ -971,42 +971,45 @@ fn draw_header(
     history: bool,
     actions: &mut PreviewActions,
 ) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_H), egui::Sense::hover());
-    let mut header = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(12.0, 5.0)))
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    header.set_clip_rect(rect);
-    header.spacing_mut().item_spacing.y = 1.0;
-    header.spacing_mut().interact_size.y = 16.0;
-    let path = content.and_then(|item| item.source_path.as_deref()).or(loading).unwrap_or("");
-    let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
-    header.horizontal(|ui| {
-        if history && header_button(ui, "←", palette).on_hover_text(i18n::t("FolderBack")).clicked() {
-            actions.back = true;
-        }
-        ui.label(RichText::new(name).size(13.5).strong().color(palette.text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if content.is_some_and(|item| item.kind == PreviewKind::Archive) {
-                let label = if expanded { i18n::t("CollapseFileList") } else { i18n::t("ExpandFileList") };
-                if header_button(ui, &label, palette).clicked() {
-                    actions.toggle_expand = true;
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().interact_size.y = 16.0;
+            let path = content.and_then(|item| item.source_path.as_deref()).or(loading).unwrap_or("");
+            let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+            let show_badge = content.is_some_and(|item| item.is_placeholder || item.is_truncated);
+            let show_archive = content.is_some_and(|item| item.kind == PreviewKind::Archive);
+            ui.horizontal(|ui| {
+                if history && header_button(ui, "←", palette).on_hover_text(i18n::t("FolderBack")).clicked() {
+                    actions.back = true;
                 }
-            }
-            if content.is_some_and(|item| item.is_truncated) {
-                badge(ui, palette, &i18n::t("BadgeTruncated"));
-            }
-            if content.is_some_and(|item| item.is_placeholder) {
-                badge(ui, palette, &i18n::t("BadgeLowRes"));
+                ui.label(RichText::new(name).size(13.5).strong().color(palette.text));
+                if show_archive || show_badge {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if show_archive {
+                            let label = if expanded { i18n::t("CollapseFileList") } else { i18n::t("ExpandFileList") };
+                            if header_button(ui, &label, palette).clicked() {
+                                actions.toggle_expand = true;
+                            }
+                        }
+                        if content.is_some_and(|item| item.is_truncated) {
+                            badge(ui, palette, &i18n::t("BadgeTruncated"));
+                        }
+                        if content.is_some_and(|item| item.is_placeholder) {
+                            badge(ui, palette, &i18n::t("BadgeLowRes"));
+                        }
+                    });
+                }
+            });
+            let meta = meta_line(content);
+            if !meta.is_empty() {
+                ui.label(RichText::new(meta).size(11.0).color(palette.text_tertiary));
             }
         });
-    });
-    let meta = meta_line(content);
-    if !meta.is_empty() {
-        header.label(RichText::new(meta).size(11.0).color(palette.text_tertiary));
-    }
-    ui.painter().hline(rect.left()..=rect.right(), rect.bottom() - 1.0, egui::Stroke::new(1.0, palette.stroke));
+    let width = ui.available_width();
+    let y = ui.cursor().min.y;
+    ui.painter().hline(ui.cursor().min.x..=ui.cursor().min.x + width, y, egui::Stroke::new(1.0, palette.stroke));
 }
 
 fn header_button(ui: &mut egui::Ui, text: &str, palette: &Palette) -> egui::Response {
