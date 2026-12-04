@@ -1,22 +1,23 @@
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT, MWMO_NONE, PM_REMOVE,
-    QS_ALLINPUT, WH_MOUSE_LL, WM_MOUSEMOVE,
+    TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    WH_MOUSE_LL,
 };
 
 use crate::hover::{HoverDetector, HoverEvent};
 
-static POS_X: AtomicI32 = AtomicI32::new(0);
-static POS_Y: AtomicI32 = AtomicI32::new(0);
-static SEQ: AtomicU64 = AtomicU64::new(0);
 static HOOK_ID: AtomicUsize = AtomicUsize::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
+/// While set, the hook thread keeps tracking the cursor but emits nothing.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+/// Resume starts a new hover from wherever the pointer already is.
+static REARM: AtomicBool = AtomicBool::new(false);
 
 pub struct MouseHook {
     rx: Receiver<HoverEvent>,
@@ -27,6 +28,8 @@ pub struct MouseHook {
 impl MouseHook {
     pub fn start(hover_ms: u64, jitter_px: i32) -> Result<Self, String> {
         STOP.store(false, Ordering::SeqCst);
+        PAUSED.store(false, Ordering::SeqCst);
+        REARM.store(false, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         let (stop_tx, stop_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -47,6 +50,15 @@ impl MouseHook {
 
     pub fn update_settings(&self, _hover_ms: u64, _jitter_px: i32) {
         // Settings are read from atomics so the hook thread can pick them up.
+    }
+
+    /// Pause suppresses hover events. Resuming rearms the detector so a pointer that
+    /// is already resting on a file can preview again without a large movement.
+    pub fn set_paused(&self, paused: bool) {
+        PAUSED.store(paused, Ordering::Release);
+        if !paused {
+            REARM.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -91,10 +103,14 @@ fn hook_thread(
     let _ = ready_tx.send(Ok(()));
 
     let mut detector = HoverDetector::new(Duration::from_millis(hover_ms as u64), jitter_px);
-    let mut last_seq = 0u64;
+    let mut last_x = i32::MIN;
+    let mut last_y = i32::MIN;
     while !STOP.load(Ordering::SeqCst) && stop_rx.try_recv().is_err() {
         unsafe {
-            let _ = MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_NONE);
+            // MWMO_INPUTAVAILABLE wakes for a hook message that arrived while we were
+            // outside the wait. Without it Windows can drop the low-level hook, and
+            // mouse moves never arrive again until the process is restarted.
+            let _ = MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -104,15 +120,30 @@ fn hook_thread(
         let hover_ms = HOVER_MS.load(Ordering::Relaxed).max(60) as u64;
         let jitter = JITTER.load(Ordering::Relaxed);
         detector.update_settings(Duration::from_millis(hover_ms), jitter);
-        let (x, y, seq) = load_pos();
-        if seq != last_seq {
-            last_seq = seq;
+        // Cursor polling is the source of truth. A low-level hook that Windows has
+        // removed (callback was late, or the tray menu stalled the installing thread)
+        // stops delivering WM_MOUSEMOVE forever; GetCursorPos still works.
+        let (x, y) = crate::win::dpi::cursor_pos();
+        if REARM.swap(false, Ordering::AcqRel) {
+            detector = HoverDetector::new(Duration::from_millis(hover_ms), jitter);
+            last_x = i32::MIN;
+            last_y = i32::MIN;
+        }
+        let paused = PAUSED.load(Ordering::Acquire);
+        if paused {
+            last_x = x;
+            last_y = y;
+        } else if x != last_x || y != last_y {
+            last_x = x;
+            last_y = y;
             if let Some(event) = detector.on_move(x, y, Instant::now()) {
                 let _ = tx.send(event);
             }
         }
-        if let Some(event) = detector.poll(Instant::now()) {
-            let _ = tx.send(event);
+        if !paused {
+            if let Some(event) = detector.poll(Instant::now()) {
+                let _ = tx.send(event);
+            }
         }
     }
     unsafe {
@@ -121,35 +152,9 @@ fn hook_thread(
     HOOK_ID.store(0, Ordering::SeqCst);
 }
 
-fn load_pos() -> (i32, i32, u64) {
-    loop {
-        let start = SEQ.load(Ordering::Acquire);
-        if start % 2 == 1 {
-            std::thread::yield_now();
-            continue;
-        }
-        let x = POS_X.load(Ordering::Relaxed);
-        let y = POS_Y.load(Ordering::Relaxed);
-        let end = SEQ.load(Ordering::Acquire);
-        if start == end {
-            return (x, y, end);
-        }
-    }
-}
-
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && wparam.0 == WM_MOUSEMOVE as usize {
-        let data = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        SEQ.fetch_add(1, Ordering::Release);
-        POS_X.store(data.pt.x, Ordering::Relaxed);
-        POS_Y.store(data.pt.y, Ordering::Relaxed);
-        SEQ.fetch_add(1, Ordering::Release);
-    }
+    // Position is read with GetCursorPos on this thread. The callback only has
+    // to return quickly so Windows does not remove the hook.
     let hook = HHOOK(HOOK_ID.load(Ordering::Relaxed) as *mut _);
     CallNextHookEx(Some(hook), code, wparam, lparam)
-}
-
-#[allow(dead_code)]
-fn _point(point: POINT) -> POINT {
-    point
 }

@@ -30,6 +30,9 @@ const WINDOW_SCALE: f32 = 0.5;
 const IMAGE_TEXTURE: usize = usize::MAX - 1;
 const VIDEO_TEXTURE: usize = usize::MAX;
 const APP_ICON: &str = r"F:\app_icon.ico";
+/// Distinct from the hidden root window. Both used to be titled "Peek", so
+/// positioning the preview resized and raised the root window instead.
+const PREVIEW_TITLE: &str = "HoverPeek Preview";
 
 static PONG_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -94,7 +97,7 @@ pub fn run(service: &mut SettingsService) -> Result<(), String> {
         video: None,
     };
     eframe::run_native(
-        "Peek",
+        "HoverPeek",
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
@@ -203,12 +206,16 @@ struct Draft {
 }
 
 struct Tray {
-    _icon: tray_icon::TrayIcon,
+    icon: tray_icon::TrayIcon,
+    pause: tray_icon::menu::MenuItem,
 }
 
 impl eframe::App for PeekApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         PONG_MS.store(now_ms(), Ordering::Relaxed);
+        // The root window is a tiny host for the event loop. It must not take
+        // mouse hits, or the file under the cursor resolves to this app.
+        ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
         self.ensure_tray(ctx);
         self.poll_theme(ctx);
         self.poll_hover();
@@ -267,12 +274,16 @@ impl PeekApp {
 
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
+        self.hook.set_paused(self.paused);
         if self.paused {
             self.session = None;
             self.hover_active = false;
             self.hide_preview();
         }
-        self.tray = None;
+        if let Some(tray) = &self.tray {
+            sync_tray(tray, self.paused);
+        }
+        logutil::info(if self.paused { "previews paused" } else { "previews resumed" });
     }
 
     fn open_settings(&mut self) {
@@ -331,6 +342,9 @@ impl PeekApp {
     }
 
     fn poll_preview(&mut self) {
+        if self.paused {
+            return;
+        }
         let Phase::Waiting { since, showed_quick } = self.phase else { return };
         if !self.hover_active && !self.preview.visible {
             self.phase = Phase::Idle;
@@ -529,6 +543,8 @@ impl PeekApp {
         self.stop_media();
         self.preview = PreviewUi::default();
         self.phase = Phase::Idle;
+        self.close_at = None;
+        self.close_rx = None;
     }
 
     fn stop_media(&mut self) {
@@ -665,7 +681,7 @@ impl PeekApp {
         let rect = self.preview.rect.unwrap_or(PixelRect::new(100, 100, 900, 700));
         let scale = self.preview.anchor.2.max(0.01) as f32;
         let builder = ViewportBuilder::default()
-            .with_title("Peek")
+            .with_title(PREVIEW_TITLE)
             .with_decorations(false)
             .with_resizable(false)
             .with_taskbar(false)
@@ -1478,7 +1494,14 @@ fn build_tray(settings: &AppSettings, paused: bool) -> Result<Tray, String> {
         .build()
         .map_err(|err| err.to_string())?;
     let _ = settings;
-    Ok(Tray { _icon: icon })
+    Ok(Tray { icon, pause })
+}
+
+fn sync_tray(tray: &Tray, paused: bool) {
+    let label = if paused { i18n::t("TrayResume") } else { i18n::t("TrayPause") };
+    tray.pause.set_text(label);
+    let tip = if paused { i18n::t("TrayPausedTooltip") } else { i18n::t("TrayTooltip") };
+    let _ = tray.icon.set_tooltip(Some(tip));
 }
 
 fn load_window_icon() -> Option<egui::IconData> {
@@ -1560,7 +1583,7 @@ fn nudge_preview(rect: PixelRect) {
         SWP_NOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     use windows::core::PCWSTR;
-    let title: Vec<u16> = std::ffi::OsStr::new("Peek").encode_wide().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = std::ffi::OsStr::new(PREVIEW_TITLE).encode_wide().chain(std::iter::once(0)).collect();
     unsafe {
         let Ok(hwnd) = FindWindowW(None, PCWSTR(title.as_ptr())) else {
             return;
